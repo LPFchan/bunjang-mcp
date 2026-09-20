@@ -1,567 +1,1071 @@
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
-
-// bunjang-mcp Worker: MCP server for Bunjang marketplace search on
-// Cloudflare Workers. Ported from the Python container that ran on OCI
-// until 2026-09-18; the `python/` tree it came from is in git history.
-//
-// A route-less backend behind the gateway Worker. It authenticates nobody:
-// the gateway has already asked auth.lost.plus who the caller is, and hands
-// the answer over in x-lost-plus-* headers, read by the shared
-// @lpfchan/gateway-identity parser. See the routes comment in wrangler.toml
-// for why this Worker holds no route of its own.
-//
-// There is NO in-memory cache: module-level state does not reliably persist
-// between Worker requests, so every tool call fetches fresh data. (The Python
-// server cached for five minutes and exposed a force_refresh argument and a
-// from_cache field; all three are gone.)
 import { identityFrom } from "@lpfchan/gateway-identity";
 import { z } from "zod";
 
 export interface Env {
-  BUNJANG_BASE_URL: string;
-  BUNJANG_API_BASE_URL: string;
-  BUNJANG_TIMEOUT_SECONDS: string;
-  BUNJANG_USER_AGENT: string;
+  BUNJANG_BASE_URL?: string;
+  BUNJANG_API_BASE_URL?: string;
+  BUNJANG_TIMEOUT_SECONDS?: string;
+  BUNJANG_USER_AGENT?: string;
 }
+
+export type Status = "on_sale" | "reserved" | "sold" | "removed" | "unknown";
+export type RequestedStatus = "on_sale" | "reserved" | "sold";
+export type Sort = "recent" | "price_low" | "price_high";
+type JsonRecord = Record<string, unknown>;
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
+const API_BASE = "https://api.bunjang.co.kr";
+const PAGE_SIZE = 60;
+const CONCURRENCY = 8;
+const MAX_CURSOR_LENGTH = 4096;
+const MAX_NATIVE_CURSOR_LENGTH = 2048;
+const SERVER_VERSION = "0.2.0";
 
-const DETAIL_CONCURRENCY = 8;
+const word = (pattern: string) =>
+  new RegExp("(?<![\\p{L}\\p{N}_])" + pattern + "(?![\\p{L}\\p{N}_])", "gu");
 
-// --- query normalization (port of normalize.py) -------------------------------
-
-const PHRASE_REPLACEMENTS: Array<[RegExp, string]> = [
-  [/\bapple watch\b/g, "애플워치"],
-  [/\bairpods max\b/g, "에어팟맥스"],
-  [/\bairpods pro\b/g, "에어팟프로"],
-  [/\bairpods\b/g, "에어팟"],
-  [/\bgalaxy z fold\b/g, "갤럭시z폴드"],
-  [/\bgalaxy z flip\b/g, "갤럭시z플립"],
-  [/\bgalaxy\b/g, "갤럭시"],
-  [/\biphone\b/g, "아이폰"],
-  [/\bipad\b/g, "아이패드"],
-  [/\bmacbook\b/g, "맥북"],
-  [/\bpro max\b/g, "프로맥스"],
-  [/\bplus\b/g, "플러스"],
-  [/\bultra\b/g, "울트라"],
-  [/\bmini\b/g, "미니"],
-  [/\bpro\b/g, "프로"],
-  [/\bmax\b/g, "맥스"],
+const PHRASES: Array<[RegExp, string]> = [
+  [word("apple watch"), "애플워치"],
+  [word("airpods max"), "에어팟맥스"],
+  [word("airpods pro"), "에어팟프로"],
+  [word("airpods"), "에어팟"],
+  [word("galaxy z fold"), "갤럭시z폴드"],
+  [word("galaxy z flip"), "갤럭시z플립"],
+  [word("galaxy"), "갤럭시"],
+  [word("iphone"), "아이폰"],
+  [word("ipad"), "아이패드"],
+  [word("macbook"), "맥북"],
+  [word("pro max"), "프로맥스"],
+  [word("plus"), "플러스"],
+  [word("ultra"), "울트라"],
+  [word("mini"), "미니"],
+  [word("pro"), "프로"],
+  [word("max"), "맥스"],
 ];
 
-const NOISE_PATTERNS: RegExp[] = [
-  /\bhow much does\b/g,
-  /\bhow much do\b/g,
-  /\bhow much is\b/g,
-  /\bhow much are\b/g,
-  /\bhow much\b/g,
-  /\bwhat is the price of\b/g,
-  /\bprice of\b/g,
-  /\bgoing for\b/g,
-  /\bgo for\b/g,
-  /\bgo these days\b/g,
-  /\bthese days\b/g,
-  /\bworth\b/g,
-  /\bselling for\b/g,
-  /\bused\b/g,
-  /\bsecond hand\b/g,
-  /\bprice\b/g,
-  /\bcurrent\b/g,
-  /\bdoes\b/g,
-  /\bdo\b/g,
-  /\bis\b/g,
-  /\bare\b/g,
-  /\bfor\b/g,
-  /\bthe\b/g,
-  /\ba\b/g,
-  /\ban\b/g,
-];
+const NOISE = [
+  "how much does",
+  "how much do",
+  "how much is",
+  "how much are",
+  "how much",
+  "what is the price of",
+  "price of",
+  "going for",
+  "go for",
+  "go these days",
+  "these days",
+  "worth",
+  "selling for",
+  "used",
+  "second hand",
+  "price",
+  "current",
+  "does",
+  "do",
+  "is",
+  "are",
+  "for",
+  "the",
+  "a",
+  "an",
+].map(word);
 
 export function normalizeSearchWord(query: string): string {
   const text = query.trim();
   if (!text) throw new Error("query must not be blank");
-
-  let normalized = text.toLowerCase();
-  normalized = normalized.replace(/[?!.:,/()[\]{}]+/g, " ");
-  normalized = normalized.replace(/\b(\d+)\s*(gb|g|tb)\b/g, "$1");
-
-  for (const [pattern, replacement] of PHRASE_REPLACEMENTS) {
-    normalized = normalized.replace(pattern, replacement);
-  }
-  for (const pattern of NOISE_PATTERNS) {
-    normalized = normalized.replace(pattern, " ");
-  }
-
-  normalized = normalized.replace(/[^0-9a-zA-Z가-힣]+/g, " ");
-  normalized = normalized.replace(/\s+/g, "");
-
-  if (normalized) return normalized;
-
+  let value = text.toLowerCase();
+  value = value.replace(/[?!.:,/()[\]{}]+/g, " ");
+  value = value.replace(word("(\\d+)\\s*(gb|g|tb)"), "$1");
+  for (const [pattern, replacement] of PHRASES) value = value.replace(pattern, replacement);
+  for (const pattern of NOISE) value = value.replace(pattern, " ");
+  value = value.replace(/[^0-9a-zA-Z가-힣]+/g, "");
+  if (value) return value;
   const fallback = text.replace(/[^0-9a-zA-Z가-힣]+/g, "");
   if (!fallback) throw new Error("query did not contain a usable search term");
   return fallback;
 }
 
-// --- response parsing (port of parser.py) --------------------------------------
-
-export interface PriceSummary {
-  sample_size: number;
-  average_price_krw: number | null;
-  highest_price_krw: number | null;
-  lowest_price_krw: number | null;
-}
-
-export interface Listing {
-  product_id: number;
-  title: string;
-  price_krw: number;
-  listing_url: string;
-  thumbnail_url: string | null;
-  description: string | null;
-  image_urls: string[];
-  status: string | null;
-  condition: string | null;
-  updated_at: string | null;
-  category_name: string | null;
-  brand_name: string | null;
-  seller_id: number | null;
-  seller_name: string | null;
-  official_seller: boolean | null;
-  favorite_count: number | null;
-  chat_count: number | null;
-  view_count: number | null;
-  free_shipping: boolean | null;
-  in_person: boolean | null;
-  care: boolean | null;
-  ad: boolean | null;
-}
-
-interface ListingDetails {
-  description: string | null;
-  image_urls: string[];
-  condition: string | null;
-  category_name: string | null;
-  brand_name: string | null;
-  seller_name: string | null;
-  view_count: number | null;
-  free_shipping: boolean | null;
-  in_person: boolean | null;
-}
-
-interface SearchPage {
-  total_count: number;
-  next_cursor: string | null;
-  listings: Listing[];
-}
-
-export interface BunjangSearchResult {
-  query: string;
-  search_word: string;
-  source_url: string;
-  fetched_at: string;
-  total_count: number;
-  offset: number;
-  next_offset: number | null;
-  has_more: boolean;
-  /**
-   * Listings whose detail request failed and so carry only search-page
-   * fields (description null, thumbnail only). Always 0 when
-   * include_details is false. Enrichment is one upstream request per
-   * listing and any of them can fail (Bunjang error, timeout, or a Workers
-   * subrequest limit), so a partial result is reported rather than hidden.
-   */
-  detail_failures: number;
-  summary: PriceSummary;
-  listings: Listing[];
-}
-
-function asRecord(value: unknown): Record<string, unknown> | null {
+function record(value: unknown): JsonRecord {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+    ? (value as JsonRecord)
+    : {};
 }
 
-// Integer coercion with the Python parser's `int(x)` shape: a value that is
-// not a number is null rather than NaN, so it never leaks into the price
-// summary or the JSON as a silent `null` mid-computation.
-function asInt(value: unknown): number | null {
-  if (value == null || value === "") return null;
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? Math.trunc(n) : null;
+function textOrNull(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const text = String(value);
+  return text === "" ? null : text;
 }
 
-export function parseSearchResponse(payload: unknown): SearchPage {
-  const searchResponse = findSearchResponse(payload);
+function descriptionValue(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
 
-  // The Python parser raised when the product list was present but not a
-  // list; treating that as "no products" would report an empty page for a
-  // response shape that has actually changed under us.
-  const rawItems = searchResponse["data"] ?? [];
-  if (!Array.isArray(rawItems)) {
-    throw new Error("Bunjang product grid did not contain a product list");
+function sourceDate(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function intOrNull(value: unknown): number | null {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && Number.isInteger(value) ? value : null;
   }
+  if (typeof value !== "string" || !value.trim()) return null;
+  const raw = value.trim();
+  if (!/^-?\d+$/.test(raw) && !/^-?\d{1,3}(,\d{3})*$/.test(raw)) return null;
+  const cleaned = raw.replace(/,/g, "");
+  const number = Number(cleaned);
+  return Number.isFinite(number) && Number.isInteger(number) ? number : null;
+}
 
-  const listings: Listing[] = [];
-  for (const item of rawItems) {
-    const record = asRecord(item);
-    if (!record || record["type"] !== "PRODUCT" || record["pid"] == null) continue;
-    listings.push(parseSearchListing(record));
+function priceOrNull(value: unknown): number | null {
+  const number = intOrNull(value);
+  return number !== null && number >= 0 ? number : null;
+}
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function safeId(value: unknown): string | null {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0) return null;
+    return String(value);
   }
-
-  const rawCursor = searchResponse["cursor"] ?? searchResponse["nextCursor"];
-  return {
-    // `totalCount or len(listings)` in the Python: a missing, unparseable or
-    // zero count falls back to what the page actually holds.
-    total_count: asInt(searchResponse["totalCount"]) || listings.length,
-    next_cursor: rawCursor ? String(rawCursor) : null,
-    listings,
-  };
+  if (typeof value !== "string" || !value || value.length > 128) return null;
+  if (!/^[A-Za-z0-9:_-]+$/.test(value)) return null;
+  return value;
 }
 
-function findSearchResponse(payload: unknown): Record<string, unknown> {
-  const root = asRecord(payload);
-  const data = root ? asRecord(root["data"]) : null;
-  if (!data) throw new Error("Bunjang search response did not contain data");
+export function normalizeStatus(value: unknown): Status {
+  const raw = typeof value === "string" ? value.toUpperCase() : "";
+  if (raw === "SELLING" || raw === "ON_SALE") return "on_sale";
+  if (raw === "RESERVED") return "reserved";
+  if (raw === "SOLD_OUT" || raw === "SOLD") return "sold";
+  return "unknown";
+}
 
-  const searchSpec = asRecord(data["searchSpec"]);
-  if (searchSpec) {
-    const blocks = searchSpec["uiBlockList"] ?? [];
-    if (!Array.isArray(blocks)) {
-      throw new Error("Bunjang search response did not contain UI blocks");
-    }
-    for (const block of blocks) {
-      const record = asRecord(block);
-      if (record && record["blockType"] === "productList.grid.main") {
-        const candidate = asRecord(record["searchResponse"]);
-        if (candidate) return candidate;
-      }
-    }
+const ErrorCodes = [
+  "authentication_required",
+  "upstream_blocked",
+  "rate_limited",
+  "timeout",
+  "parse_failed",
+  "invalid_query",
+  "unsupported_filter",
+  "cursor_mismatch",
+] as const;
+type ErrorCode = (typeof ErrorCodes)[number];
+
+const EvidenceErrorSchema = z.object({
+  code: z.string(),
+  retryable: z.boolean(),
+});
+const DetailErrorSchema = z.object({ code: z.string() });
+
+const SellerEvidenceSchema = z.object({
+  marketplace: z.literal("bunjang"),
+  seller_id: z.string(),
+  checked_at: z.string(),
+  status: z.enum(["available", "unavailable", "failed"]),
+  source_metrics: z.object({ salesCount: z.number().int().nullable() }),
+  safe_trade_count: z.object({
+    value: z.null(),
+    status: z.enum(["unavailable", "failed"]),
+    reason: z.string(),
+  }),
+  review_evidence: z.object({
+    status: z.enum(["not_requested", "unavailable", "failed"]),
+    events: z.array(z.record(z.string(), z.unknown())),
+    scan_complete: z.boolean().nullable(),
+  }),
+  error: EvidenceErrorSchema.nullable().optional(),
+});
+
+const ListingSchema = z.object({
+  marketplace: z.literal("bunjang"),
+  listing_id: z.string(),
+  listing_url: z.string(),
+  title: z.string(),
+  description: z.string().nullable(),
+  price_krw: z.number().int().nonnegative().nullable(),
+  status: z.enum(["on_sale", "reserved", "sold", "removed", "unknown"]),
+  raw_status: z.string().nullable(),
+  seller_id: z.string().nullable(),
+  category: z.object({ id: z.string().nullable(), name: z.string().nullable() }),
+  observed_at: z.string(),
+  created_at: z.string().nullable(),
+  updated_at: z.string().nullable(),
+  sold_at: z.null(),
+  detail_status: z.enum(["not_requested", "available", "unavailable", "failed"]),
+  detail_checked_at: z.string().nullable(),
+  detail_error: DetailErrorSchema.nullable(),
+  seller_evidence_status: z.enum(["not_requested", "available", "unavailable", "failed"]),
+  seller_checked_at: z.string().nullable(),
+  seller_error: EvidenceErrorSchema.nullable(),
+  seller_evidence: SellerEvidenceSchema.nullable(),
+  thumbnail_url: z.string().nullable(),
+  image_urls: z.array(z.string()),
+  promoted_marketplace_product: z.boolean().nullable(),
+  condition: z.string().nullable(),
+  category_name: z.string().nullable(),
+  brand_name: z.string().nullable(),
+  seller_name: z.string().nullable(),
+  official_seller: z.boolean().nullable(),
+  favorite_count: z.number().int().nullable(),
+  chat_count: z.number().int().nullable(),
+  view_count: z.number().int().nullable(),
+  free_shipping: z.boolean().nullable(),
+  in_person: z.boolean().nullable(),
+  care: z.boolean().nullable(),
+  ad: z.boolean().nullable(),
+});
+
+const PaginationSchema = z.object({
+  native_page_size: z.number().int().positive(),
+  raw_count: z.number().int().nonnegative(),
+  next_cursor: z.string().nullable(),
+  has_more: z.boolean().nullable(),
+  total_count: z.object({
+    value: z.number().int().nullable(),
+    kind: z.enum(["exact", "estimated", "unavailable"]),
+  }),
+});
+
+const SearchDataShape = {
+  page_observed_at: z.string(),
+  effective_request: z.record(z.string(), z.unknown()),
+  applied_filters: z.object({
+    price: z.object({
+      upstream: z.enum(["range", "none", "unsupported"]),
+      post_filter: z.boolean(),
+    }),
+    status: z.object({
+      requested: z.array(z.enum(["on_sale", "reserved", "sold"])).nullable(),
+      upstream: z.enum(["include_sold", "include_reserved", "exclude_sold", "none"]),
+      post_filter: z.array(z.enum(["on_sale", "reserved", "sold"])).nullable(),
+    }),
+  }),
+  scanned_count: z.number().int().nonnegative(),
+  returned_count: z.number().int().nonnegative(),
+  excluded_counts: z.object({
+    status: z.number().int().nonnegative(),
+    external_ad: z.number().int().nonnegative(),
+    unknown_status: z.number().int().nonnegative(),
+  }),
+  listings: z.array(ListingSchema),
+  pagination: PaginationSchema,
+  warnings: z.array(z.object({ code: z.string(), message: z.string() })),
+};
+
+const SearchOutputSchema = z
+  .union([
+    z.object({ outcome: z.literal("ok"), ...SearchDataShape }),
+    z.object({ outcome: z.literal("partial"), ...SearchDataShape }),
+    z.object({
+      outcome: z.literal("error"),
+      effective_request: z.record(z.string(), z.unknown()).optional(),
+      error: z.object({
+        code: z.enum(ErrorCodes),
+        retryable: z.boolean(),
+        retry_after_seconds: z.number().int().nonnegative().optional(),
+        message: z.string().optional(),
+      }),
+      request_cursor: z.string().nullable(),
+      pagination: z.object({ has_more: z.null(), next_cursor: z.null() }),
+    }),
+  ])
+  .meta({ type: "object" });
+
+type Listing = z.infer<typeof ListingSchema>;
+export type BunjangSearchResult = z.infer<typeof SearchOutputSchema>;
+
+export interface SearchInput {
+  query?: string;
+  search_word?: string;
+  min_price_krw?: number;
+  max_price_krw?: number;
+  statuses?: RequestedStatus[];
+  sort?: Sort;
+  cursor?: string | null;
+  include_details?: boolean;
+  include_seller_evidence?: boolean;
+}
+
+const SearchInputSchema = z
+  .object({
+    query: z.string().max(512).optional(),
+    search_word: z.string().max(512).optional(),
+    min_price_krw: z.number().int().nonnegative().optional(),
+    max_price_krw: z.number().int().nonnegative().optional(),
+    statuses: z.array(z.enum(["on_sale", "reserved", "sold"])).max(3).optional(),
+    sort: z.enum(["recent", "price_low", "price_high"]).default("recent"),
+    cursor: z.string().nullable().optional(),
+    include_details: z.boolean().default(true),
+    include_seller_evidence: z.boolean().default(false),
+  })
+  .strict();
+
+const SellerBatchSchema = z
+  .object({
+    seller_ids: z
+      .array(z.string().trim().regex(/^[A-Za-z0-9:_-]{1,128}$/))
+      .min(1)
+      .max(100),
+  })
+  .strict();
+
+class DomainError extends Error {
+  constructor(
+    public readonly code: ErrorCode,
+    public readonly retryable: boolean,
+    public readonly retryAfter?: number,
+    message?: string,
+  ) {
+    super(message ?? code);
+    this.name = "DomainError";
   }
-
-  const responses = asRecord(data["responses"]);
-  if (responses) {
-    const mainGrid = asRecord(responses["mainGrid"]);
-    if (mainGrid) {
-      const candidate = asRecord(mainGrid["searchResponse"]);
-      if (candidate) return candidate;
-    }
-  }
-
-  throw new Error("Bunjang search response did not contain a product grid");
 }
 
-function parseSearchListing(item: Record<string, unknown>): Listing {
-  const productId = Number(item["pid"]);
-  const shop = asRecord(item["shop"]) ?? {};
-  const thumbnailUrl = thumbnailUrlFromTemplate(item["productImage"]);
-  return {
-    product_id: productId,
-    title: item["name"] != null ? String(item["name"]) : "",
-    price_krw: asInt(item["price"]) ?? 0,
-    listing_url: `https://m.bunjang.co.kr/products/${productId}`,
-    thumbnail_url: thumbnailUrl,
-    description: null,
-    image_urls: thumbnailUrl ? [thumbnailUrl] : [],
-    status: item["status"] != null ? String(item["status"]) : null,
-    condition: null,
-    updated_at: item["updatedAt"] != null ? String(item["updatedAt"]) : null,
-    category_name: null,
-    brand_name: null,
-    seller_id: asInt(shop["uid"]),
-    seller_name: null,
-    official_seller: shop["isOfficialSeller"] != null ? Boolean(shop["isOfficialSeller"]) : null,
-    favorite_count: asInt(item["favoriteCount"]),
-    chat_count: asInt(item["buntalkCount"]),
-    view_count: null,
-    free_shipping: null,
-    in_person: null,
-    care: item["care"] != null ? Boolean(item["care"]) : null,
-    ad: item["ad"] != null ? Boolean(item["ad"]) : null,
-  };
-}
-
-export function parseProductDetail(payload: unknown): ListingDetails {
-  const root = asRecord(payload);
-  const data = root ? asRecord(root["data"]) : null;
-  const product = data ? asRecord(data["product"]) : null;
-  if (!product) throw new Error("Bunjang product response did not contain product data");
-
-  const metrics = asRecord(product["metrics"]) ?? {};
-  const trade = asRecord(product["trade"]) ?? {};
-  const category = asRecord(product["category"]) ?? {};
-  const brand = asRecord(product["brand"]) ?? {};
-  const shop = data ? asRecord(data["shop"]) ?? {} : {};
-
-  const imageCount = asInt(product["imageCount"]) ?? 0;
-
-  return {
-    description: product["description"] != null ? String(product["description"]) : null,
-    image_urls: originalImageUrls(product["imageUrl"], imageCount),
-    condition: product["condition"] != null ? String(product["condition"]) : null,
-    category_name: category["name"] != null ? String(category["name"]) : null,
-    brand_name: brand["name"] != null ? String(brand["name"]) : null,
-    seller_name: shop["name"] != null ? String(shop["name"]) : null,
-    view_count: asInt(metrics["viewCount"]),
-    free_shipping: trade["freeShipping"] != null ? Boolean(trade["freeShipping"]) : null,
-    in_person: trade["inPerson"] != null ? Boolean(trade["inPerson"]) : null,
-  };
-}
-
-function thumbnailUrlFromTemplate(imageTemplate: unknown): string | null {
-  if (typeof imageTemplate !== "string" || !imageTemplate) return null;
-  return imageTemplate.replace("{cnt}", "1").replace("{res}", "360");
-}
-
-function originalImageUrls(imageTemplate: unknown, imageCount: number): string[] {
-  if (typeof imageTemplate !== "string" || !imageTemplate || imageCount < 1) return [];
-  const originalTemplate = imageTemplate.replace("_w{res}", "").replace("{res}", "");
-  const urls: string[] = [];
-  for (let index = 1; index <= imageCount; index++) {
-    urls.push(originalTemplate.replace("{cnt}", String(index)));
-  }
-  return urls;
-}
-
-// --- upstream API (port of client.py) -------------------------------------------
-
-class BunjangFetchError extends Error {}
-
-function timeoutMs(env: Env): number {
+function configFrom(env: Env) {
   const seconds = Number.parseFloat(env.BUNJANG_TIMEOUT_SECONDS || "20");
-  return Math.round((Number.isFinite(seconds) ? seconds : 20) * 1000);
+  const timeoutMs = Math.max(1, Math.round((Number.isFinite(seconds) ? seconds : 20) * 1000));
+  return {
+    timeoutMs,
+    apiBase: (env.BUNJANG_API_BASE_URL || API_BASE).replace(/\/+$/, ""),
+    pageBase: (env.BUNJANG_BASE_URL || "https://m.bunjang.co.kr").replace(/\/+$/, ""),
+    userAgent: env.BUNJANG_USER_AGENT || DEFAULT_USER_AGENT,
+  };
 }
 
-async function getJson(env: Env, url: string, params?: Record<string, string>): Promise<unknown> {
-  const baseUrl = (env.BUNJANG_BASE_URL || "https://m.bunjang.co.kr").replace(/\/+$/, "");
-  const target = new URL(url);
-  if (params) {
-    for (const [key, value] of Object.entries(params)) target.searchParams.set(key, value);
+function classify(error: unknown): DomainError {
+  if (error instanceof DomainError) return error;
+  if (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  ) {
+    return new DomainError("timeout", true, undefined, "Bunjang request timed out");
   }
-  let resp: Response;
+  return new DomainError("upstream_blocked", true, undefined, "Bunjang request could not be completed");
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    resp = await fetch(target.toString(), {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new DomainError("timeout", true, undefined, "Bunjang request timed out")),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+async function getJson(
+  config: ReturnType<typeof configFrom>,
+  path: string,
+  params: Record<string, string>,
+): Promise<unknown> {
+  const url = new URL(config.apiBase + path);
+  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
       headers: {
         accept: "application/json",
         "accept-language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-        origin: baseUrl,
-        referer: baseUrl + "/",
-        "user-agent": env.BUNJANG_USER_AGENT || DEFAULT_USER_AGENT,
+        origin: config.pageBase,
+        referer: config.pageBase + "/",
+        "user-agent": config.userAgent,
       },
-      signal: AbortSignal.timeout(timeoutMs(env)),
+      signal: AbortSignal.timeout(config.timeoutMs),
     });
-  } catch {
-    throw new BunjangFetchError("Could not fetch Bunjang API endpoint " + url);
+  } catch (error) {
+    throw classify(error);
   }
-  if (resp.status !== 200) {
-    throw new BunjangFetchError(`Bunjang returned HTTP ${resp.status} for ${url}`);
+
+  if (response.status === 401) {
+    throw new DomainError("authentication_required", false, undefined, "Bunjang returned HTTP 401");
   }
-  if (!(resp.headers.get("content-type") ?? "").includes("application/json")) {
-    throw new BunjangFetchError("Bunjang returned non-JSON content for " + url);
+  if (response.status === 403) {
+    throw new DomainError("upstream_blocked", false, undefined, "Bunjang returned HTTP 403");
   }
-  let payload: unknown;
+  if (response.status === 429) {
+    const retryAfterHeader = response.headers.get("retry-after")?.trim() || null;
+    const retryAfter = retryAfterHeader === null ? Number.NaN : Number(retryAfterHeader);
+    throw new DomainError(
+      "rate_limited",
+      true,
+      Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined,
+      "Bunjang rate limited the request",
+    );
+  }
+  if (response.status >= 500) {
+    throw new DomainError("upstream_blocked", true, undefined, "Bunjang returned HTTP " + response.status);
+  }
+  if (!response.ok) {
+    throw new DomainError("upstream_blocked", false, undefined, "Bunjang returned HTTP " + response.status);
+  }
+
   try {
-    payload = await resp.json();
-  } catch {
-    throw new BunjangFetchError("Bunjang returned invalid JSON for " + url);
+    return await withTimeout(response.json(), config.timeoutMs);
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    const classified = classify(error);
+    if (classified.code === "timeout") throw classified;
+    throw new DomainError("parse_failed", false, undefined, "Bunjang returned invalid JSON");
   }
-  if (!asRecord(payload)) {
-    throw new BunjangFetchError("Bunjang returned an invalid response for " + url);
+}
+
+function effectiveSearchWord(input: { query?: string; search_word?: string }): string {
+  if (typeof input.search_word === "string" && input.search_word.trim()) return input.search_word;
+  if (typeof input.query === "string" && input.query.trim()) {
+    try {
+      return normalizeSearchWord(input.query);
+    } catch (error) {
+      throw new DomainError(
+        "invalid_query",
+        false,
+        undefined,
+        error instanceof Error ? error.message : "Invalid query",
+      );
+    }
   }
-  return payload;
+  throw new DomainError("invalid_query", false, undefined, "Provide query or a nonblank search_word");
 }
 
-function buildSearchUrl(env: Env, searchWord: string): string {
-  const baseUrl = (env.BUNJANG_BASE_URL || "https://m.bunjang.co.kr").replace(/\/+$/, "");
-  return `${baseUrl}/keywords/${encodeURIComponent(searchWord.trim())}`;
+function requestedStatuses(input: SearchInput): RequestedStatus[] | null {
+  const values = [...new Set(input.statuses ?? [])];
+  return values.length ? values : null;
 }
 
-async function fetchSearch(
-  env: Env,
-  searchWord: string,
-  cursor: string | null,
-): Promise<{ sourceUrl: string; payload: unknown }> {
-  if (!searchWord.trim()) throw new BunjangFetchError("search_word must not be blank");
-  const apiBase = (env.BUNJANG_API_BASE_URL || "https://api.bunjang.co.kr").replace(/\/+$/, "");
-  let apiUrl: string;
-  let params: Record<string, string>;
-  if (cursor === null) {
-    apiUrl = `${apiBase}/api/search/v8/pw/product/specs/keyword`;
-    params = { q: searchWord };
-  } else {
-    apiUrl = `${apiBase}/api/search/v8/web/search`;
-    params = { q: searchWord, policyKey: "pw.product.keyword", cursor, size: "60" };
-  }
-  const payload = await getJson(env, apiUrl, params);
-  return { sourceUrl: buildSearchUrl(env, searchWord), payload };
-}
-
-async function fetchProductDetail(env: Env, productId: number): Promise<unknown> {
-  const apiBase = (env.BUNJANG_API_BASE_URL || "https://api.bunjang.co.kr").replace(/\/+$/, "");
-  return getJson(env, `${apiBase}/api/pms/v1/products/${productId}/detail/web`);
-}
-
-// --- search service (port of service.py, without the cache) ----------------------
-
-function summarize(listings: Listing[]): PriceSummary {
-  const prices = listings.map((listing) => listing.price_krw);
-  const total = prices.reduce((sum, price) => sum + price, 0);
+function cursorKey(input: SearchInput, searchWord: string) {
   return {
-    sample_size: prices.length,
-    average_price_krw: prices.length ? Math.round(total / prices.length) : null,
-    highest_price_krw: prices.length ? Math.max(...prices) : null,
-    lowest_price_krw: prices.length ? Math.min(...prices) : null,
+    version: 1,
+    platform: "bunjang",
+    search_word: searchWord,
+    min_price_krw: input.min_price_krw ?? null,
+    max_price_krw: input.max_price_krw ?? null,
+    statuses: [...(requestedStatuses(input) ?? [])].sort(),
+    sort: input.sort ?? "recent",
+    native_page_size: PAGE_SIZE,
   };
 }
 
-export async function searchListings(
-  env: Env,
-  opts: {
-    query: string;
-    searchWord?: string | null;
-    offset?: number;
-    maxListings?: number;
-    includeDetails?: boolean;
-  },
-): Promise<BunjangSearchResult> {
-  const offset = opts.offset ?? 0;
-  const maxListings = opts.maxListings ?? 20;
-  const includeDetails = opts.includeDetails ?? true;
-  if (offset < 0) throw new Error("offset must not be negative");
-  if (maxListings < 1 || maxListings > 60) {
-    throw new Error("max_listings must be between 1 and 60");
+function base64UrlEncode(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlDecode(value: string): string {
+  const binary = atob(
+    value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (value.length % 4)) % 4),
+  );
+  return new TextDecoder().decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+}
+
+function encodeCursor(key: JsonRecord, nativeCursor: string): string {
+  const encoded = base64UrlEncode(JSON.stringify({ key, native_cursor: nativeCursor }));
+  if (encoded.length > MAX_CURSOR_LENGTH) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang continuation cursor is too large");
   }
+  return encoded;
+}
 
-  const effectiveSearchWord =
-    opts.searchWord && opts.searchWord.trim()
-      ? opts.searchWord.trim()
-      : normalizeSearchWord(opts.query);
-
-  const listings: Listing[] = [];
-  const seenProductIds = new Set<number>();
-  const seenCursors = new Set<string>();
-  let cursor: string | null = null;
-  const targetCount = offset + maxListings;
-  let sourceUrl = buildSearchUrl(env, effectiveSearchWord);
-  let fetchedAt = new Date().toISOString();
-  let totalCount = 0;
-  let canFetchMore = true;
-
-  while (listings.length < targetCount && canFetchMore) {
-    if (cursor !== null) {
-      if (seenCursors.has(cursor)) break;
-      seenCursors.add(cursor);
-    }
-
-    const { sourceUrl: pageSourceUrl, payload } = await fetchSearch(env, effectiveSearchWord, cursor);
-    const page = parseSearchResponse(payload);
-    sourceUrl = pageSourceUrl;
-    if (listings.length === 0) {
-      fetchedAt = new Date().toISOString();
-      totalCount = page.total_count;
-    }
-    for (const listing of page.listings) {
-      if (!seenProductIds.has(listing.product_id)) {
-        seenProductIds.add(listing.product_id);
-        listings.push(listing);
-      }
-    }
-    cursor = page.next_cursor;
-    canFetchMore = cursor !== null && listings.length < totalCount;
+function decodeCursor(value: string, key: JsonRecord): string {
+  if (value.length === 0 || value.length > MAX_CURSOR_LENGTH || !/^[A-Za-z0-9_-]+$/.test(value)) {
+    throw new DomainError("cursor_mismatch", false, undefined, "Cursor is malformed");
   }
+  try {
+    const state = record(JSON.parse(base64UrlDecode(value)));
+    const nativeCursor = state.native_cursor;
+    if (
+      JSON.stringify(state.key) !== JSON.stringify(key) ||
+      typeof nativeCursor !== "string" ||
+      nativeCursor.length === 0 ||
+      nativeCursor.length > MAX_NATIVE_CURSOR_LENGTH ||
+      /https?:\/\//i.test(nativeCursor) ||
+      /[\u0000-\u001f\u007f]/.test(nativeCursor)
+    ) {
+      throw new Error("mismatch");
+    }
+    return nativeCursor;
+  } catch {
+    throw new DomainError("cursor_mismatch", false, undefined, "Cursor does not match this search");
+  }
+}
 
-  const selected = listings.slice(offset, targetCount);
-  const nextIndex = offset + selected.length;
-  const hasMore = nextIndex < listings.length || (canFetchMore && nextIndex < totalCount);
+function validateNativeCursor(value: string): string {
+  if (
+    value.length > MAX_NATIVE_CURSOR_LENGTH ||
+    /https?:\/\//i.test(value) ||
+    /[\u0000-\u001f\u007f]/.test(value) ||
+    /\s/.test(value)
+  ) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang product grid contained a malformed cursor");
+  }
+  return value;
+}
 
-  const result: BunjangSearchResult = {
-    query: opts.query,
-    search_word: effectiveSearchWord,
-    source_url: sourceUrl,
-    fetched_at: fetchedAt,
-    total_count: totalCount,
-    offset,
-    next_offset: hasMore ? nextIndex : null,
-    has_more: hasMore,
-    detail_failures: 0,
-    summary: summarize(selected),
-    listings: selected,
+function nativeParams(input: SearchInput, searchWord: string, nativeCursor: string | null): Record<string, string> {
+  const params: Record<string, string> = {
+    policyKey: "mw.product.keyword",
+    q: searchWord,
+    size: String(PAGE_SIZE),
+    sort:
+      input.sort === "price_low"
+        ? "price_asc"
+        : input.sort === "price_high"
+          ? "price_desc"
+          : "latest",
   };
+  if (input.min_price_krw !== undefined) params.minPrice = String(input.min_price_krw);
+  if (input.max_price_krw !== undefined) params.maxPrice = String(input.max_price_krw);
+  if (nativeCursor) params.cursor = nativeCursor;
 
-  if (includeDetails) result.detail_failures = await enrichListings(env, result.listings);
+  const statuses = requestedStatuses(input) ?? [];
+  if (statuses.includes("sold")) params.status = "SOLD_OUT";
+  else if (statuses.includes("reserved")) params.status = "RESERVED";
+  return params;
+}
+
+type SearchGrid = { items: JsonRecord[]; next_cursor: string | null };
+
+function searchResponseFrom(value: unknown): JsonRecord | null {
+  const candidate = record(value);
+  const response = record(candidate.searchResponse);
+  return Object.keys(response).length ? response : null;
+}
+
+function extractSearchGrid(payload: unknown): SearchGrid {
+  const data = record(record(payload).data);
+  let response: JsonRecord | null = null;
+
+  const mainGrid = record(record(data.responses).mainGrid);
+  response = searchResponseFrom(mainGrid);
+
+  if (!response) {
+    const searchSpec = record(data.searchSpec);
+    const blocks = searchSpec.uiBlockList;
+    if (Array.isArray(blocks)) {
+      const main = blocks.find((block) => record(block).blockType === "productList.grid.main");
+      response = searchResponseFrom(main);
+    }
+    if (!response) response = searchResponseFrom(searchSpec.mainblock);
+  }
+
+  if (!response) {
+    throw new DomainError(
+      "parse_failed",
+      false,
+      undefined,
+      "Bunjang search response did not contain the main product grid",
+    );
+  }
+  if (!Array.isArray(response.data)) {
+    throw new DomainError(
+      "parse_failed",
+      false,
+      undefined,
+      "Bunjang product grid did not contain a valid product list",
+    );
+  }
+  if (response.data.some((item) => typeof item !== "object" || item === null || Array.isArray(item))) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang product grid contained a malformed row");
+  }
+
+  const cursor = response.cursor;
+  const nextCursor = response.nextCursor;
+  for (const value of [cursor, nextCursor]) {
+    if (value !== undefined && value !== null && typeof value !== "string") {
+      throw new DomainError("parse_failed", false, undefined, "Bunjang product grid contained a malformed cursor");
+    }
+  }
+  if (typeof cursor === "string" && typeof nextCursor === "string" && cursor !== nextCursor) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang product grid contained conflicting cursors");
+  }
+  const selected = typeof cursor === "string" ? cursor : typeof nextCursor === "string" ? nextCursor : null;
+  return { items: response.data as JsonRecord[], next_cursor: selected ? validateNativeCursor(selected) : null };
+}
+
+function isExternalAd(item: JsonRecord): boolean {
+  const type = typeof item.type === "string" ? item.type.toUpperCase() : "";
+  const adType = typeof item.adType === "string" ? item.adType.toUpperCase() : "";
+  return type === "EXT_AD" || adType === "EXT_AD";
+}
+
+function thumbnailUrlFromTemplate(value: unknown): string | null {
+  return typeof value === "string" && value ? value.replace("{cnt}", "1").replace("{res}", "360") : null;
+}
+
+function originalImageUrls(value: unknown, count: number): string[] {
+  if (typeof value !== "string" || !value || count < 1) return [];
+  const template = value.replace("_w{res}", "").replace("{res}", "");
+  return Array.from({ length: Math.min(count, 50) }, (_, index) =>
+    template.replace("{cnt}", String(index + 1)),
+  );
+}
+
+function promotionFlag(item: JsonRecord): boolean | null {
+  for (const key of ["promoted", "isPromoted", "ad"]) {
+    if (typeof item[key] === "boolean") return item[key] as boolean;
+  }
+  return null;
+}
+
+function parseSearchListing(item: JsonRecord, observedAt = now()): Listing {
+  const listingId = safeId(item.pid);
+  if (!listingId) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang listing did not contain a safe pid");
+  }
+
+  const shop = record(item.shop);
+  const category = record(item.category);
+  const sellerId = safeId(shop.uid ?? item.uid);
+  const thumbnail = thumbnailUrlFromTemplate(item.productImage);
+  const categoryId = safeId(item.categoryId ?? category.id);
+
+  return {
+    marketplace: "bunjang",
+    listing_id: listingId,
+    listing_url: "https://m.bunjang.co.kr/products/" + encodeURIComponent(listingId),
+    title: typeof item.name === "string" ? item.name : "",
+    description: null,
+    price_krw: priceOrNull(item.price),
+    status: normalizeStatus(item.status),
+    raw_status: textOrNull(item.status),
+    seller_id: sellerId,
+    category: { id: categoryId, name: textOrNull(item.categoryName ?? category.name) },
+    observed_at: observedAt,
+    created_at: sourceDate(item.createdAt),
+    updated_at: sourceDate(item.updatedAt),
+    sold_at: null,
+    detail_status: "not_requested",
+    detail_checked_at: null,
+    detail_error: null,
+    seller_evidence_status: "not_requested",
+    seller_checked_at: null,
+    seller_error: null,
+    seller_evidence: null,
+    thumbnail_url: thumbnail,
+    image_urls: thumbnail ? [thumbnail] : [],
+    promoted_marketplace_product: promotionFlag(item),
+    condition: textOrNull(item.condition),
+    category_name: textOrNull(item.categoryName ?? category.name),
+    brand_name: textOrNull(item.brandName ?? record(item.brand).name),
+    seller_name: textOrNull(shop.name),
+    official_seller: typeof shop.isOfficialSeller === "boolean" ? shop.isOfficialSeller : null,
+    favorite_count: intOrNull(item.favoriteCount),
+    chat_count: intOrNull(item.buntalkCount),
+    view_count: intOrNull(item.viewCount),
+    free_shipping: typeof item.freeShipping === "boolean" ? item.freeShipping : null,
+    in_person: typeof item.inPerson === "boolean" ? item.inPerson : null,
+    care: typeof item.care === "boolean" ? item.care : null,
+    ad: typeof item.ad === "boolean" ? item.ad : null,
+  };
+}
+
+export function parseSearchResponse(payload: unknown): {
+  total_count: null;
+  next_cursor: string | null;
+  listings: Listing[];
+} {
+  const grid = extractSearchGrid(payload);
+  const observed = now();
+  const listings: Listing[] = [];
+  for (const item of grid.items) {
+    if (isExternalAd(item)) continue;
+    listings.push(parseSearchListing(item, observed));
+  }
+  return { total_count: null, next_cursor: grid.next_cursor, listings };
+}
+
+export interface ProductDetail {
+  description: string | null;
+  image_urls: string[];
+  condition: string | null;
+  category_name: string | null;
+  brand_name: string | null;
+  seller_name: string | null;
+  view_count: number | null;
+  free_shipping: boolean | null;
+  in_person: boolean | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export function parseProductDetail(payload: unknown): ProductDetail {
+  const root = record(payload);
+  const data = record(root.data);
+  const product = record(data.product);
+  if (!Object.keys(product).length) {
+    throw new DomainError(
+      "parse_failed",
+      false,
+      undefined,
+      "Bunjang product response did not contain product data",
+    );
+  }
+  const category = record(product.category);
+  const brand = record(product.brand);
+  const trade = record(product.trade);
+  const metrics = record(product.metrics);
+  if (!safeId(product.pid) || !Object.keys(product).some((key) =>
+    ["name", "description", "price", "imageUrl", "saleStatus", "updatedAt", "category", "metrics"].includes(key),
+  )) {
+    throw new DomainError("parse_failed", false, undefined, "Bunjang product response contained malformed product data");
+  }
+  return {
+    description: descriptionValue(product.description),
+    image_urls: originalImageUrls(product.imageUrl, intOrNull(product.imageCount) ?? 0),
+    condition: textOrNull(product.condition),
+    category_name: textOrNull(category.name),
+    brand_name: textOrNull(brand.name),
+    seller_name: textOrNull(record(data.shop).name),
+    view_count: intOrNull(metrics.viewCount),
+    free_shipping:
+      typeof product.freeShipping === "boolean"
+        ? product.freeShipping
+        : typeof trade.freeShipping === "boolean"
+          ? trade.freeShipping
+          : null,
+    in_person:
+      typeof product.inPerson === "boolean"
+        ? product.inPerson
+        : typeof trade.inPerson === "boolean"
+          ? trade.inPerson
+          : null,
+    created_at: sourceDate(product.createdAt),
+    updated_at: sourceDate(product.updatedAt),
+  };
+}
+
+function errorDetails(error: unknown): { code: string; retryable: boolean } {
+  const value = error instanceof DomainError ? error : classify(error);
+  return { code: value.code, retryable: value.retryable };
+}
+
+async function mapConcurrent<T>(ids: string[], fn: (id: string) => Promise<T>): Promise<Map<string, T>> {
+  const values = new Map<string, T>();
+  let next = 0;
+  async function lane() {
+    while (true) {
+      const index = next++;
+      if (index >= ids.length) return;
+      const id = ids[index];
+      values.set(id, await fn(id));
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ids.length) }, () => lane()));
+  return values;
+}
+
+async function enrichDetails(config: ReturnType<typeof configFrom>, listings: Listing[]): Promise<boolean> {
+  const ids = [...new Set(listings.map((listing) => listing.listing_id))];
+  const failed = await mapConcurrent(ids, async (id) => {
+    const checked = now();
+    try {
+      const detail = parseProductDetail(
+        await getJson(config, "/api/pms/v1/products/" + encodeURIComponent(id) + "/detail/web", {}),
+      );
+      for (const listing of listings) {
+        if (listing.listing_id !== id) continue;
+        listing.description = detail.description;
+        if (detail.image_urls.length) listing.image_urls = detail.image_urls;
+        if (detail.condition !== null) listing.condition = detail.condition;
+        if (detail.category_name !== null) {
+          listing.category_name = detail.category_name;
+          listing.category.name = detail.category_name;
+        }
+        if (detail.brand_name !== null) listing.brand_name = detail.brand_name;
+        if (detail.seller_name !== null) listing.seller_name = detail.seller_name;
+        if (detail.view_count !== null) listing.view_count = detail.view_count;
+        if (detail.free_shipping !== null) listing.free_shipping = detail.free_shipping;
+        if (detail.in_person !== null) listing.in_person = detail.in_person;
+        if (detail.created_at !== null && listing.created_at === null) listing.created_at = detail.created_at;
+        if (detail.updated_at !== null && listing.updated_at === null) listing.updated_at = detail.updated_at;
+        listing.detail_status = "available";
+        listing.detail_checked_at = checked;
+        listing.detail_error = null;
+      }
+      return false;
+    } catch (error) {
+      const failure = errorDetails(error);
+      for (const listing of listings) {
+        if (listing.listing_id !== id) continue;
+        listing.detail_status = "failed";
+        listing.detail_checked_at = checked;
+        listing.detail_error = { code: failure.code };
+      }
+      return true;
+    }
+  });
+  return [...failed.values()].some(Boolean);
+}
+
+type SellerEvidence = z.infer<typeof SellerEvidenceSchema>;
+
+async function fetchSeller(config: ReturnType<typeof configFrom>, sellerId: string): Promise<SellerEvidence> {
+  const checked = now();
+  try {
+    const root = record(
+      await getJson(config, "/api/ums/v1/users/" + encodeURIComponent(sellerId) + "/shop-details", {}),
+    );
+    const data = record(root.data);
+    const stats = record(data.stats);
+    if (!Object.keys(data).length || !Object.keys(stats).length) {
+      throw new DomainError("parse_failed", false, undefined, "Bunjang seller response did not contain stats");
+    }
+    const rawSales = stats.salesCount;
+    if (rawSales !== undefined && rawSales !== null && intOrNull(rawSales) === null) {
+      throw new DomainError(
+        "parse_failed",
+        false,
+        undefined,
+        "Bunjang seller response contained malformed salesCount",
+      );
+    }
+    const salesCount = rawSales === undefined || rawSales === null ? null : intOrNull(rawSales);
+    if (salesCount !== null && salesCount < 0) {
+      throw new DomainError(
+        "parse_failed",
+        false,
+        undefined,
+        "Bunjang seller response contained a negative salesCount",
+      );
+    }
+    const status = salesCount === null ? "unavailable" : "available";
+    return {
+      marketplace: "bunjang",
+      seller_id: sellerId,
+      checked_at: checked,
+      status,
+      source_metrics: { salesCount },
+      safe_trade_count: { value: null, status: "unavailable", reason: "equivalence_unverified" },
+      review_evidence: { status: "not_requested", events: [], scan_complete: null },
+    };
+  } catch (error) {
+    const failure = errorDetails(error);
+    return {
+      marketplace: "bunjang",
+      seller_id: sellerId,
+      checked_at: checked,
+      status: "failed",
+      source_metrics: { salesCount: null },
+      safe_trade_count: { value: null, status: "failed", reason: failure.code },
+      review_evidence: { status: "not_requested", events: [], scan_complete: null },
+      error: failure,
+    };
+  }
+}
+
+async function enrichSellers(config: ReturnType<typeof configFrom>, listings: Listing[]): Promise<boolean> {
+  const ids = [...new Set(listings.map((listing) => listing.seller_id).filter((id): id is string => id !== null))];
+  const values = await mapConcurrent(ids, (id) => fetchSeller(config, id));
+  let partial = false;
+  for (const listing of listings) {
+    listing.seller_checked_at = now();
+    if (!listing.seller_id) {
+      listing.seller_evidence_status = "unavailable";
+      listing.seller_error = { code: "missing_seller_id", retryable: false };
+      partial = true;
+      continue;
+    }
+    const evidence = values.get(listing.seller_id);
+    if (!evidence) {
+      listing.seller_evidence_status = "failed";
+      listing.seller_error = { code: "seller_fetch_failed", retryable: true };
+      partial = true;
+      continue;
+    }
+    listing.seller_evidence = evidence;
+    listing.seller_evidence_status = evidence.status;
+    listing.seller_checked_at = evidence.checked_at;
+    listing.seller_error = evidence.error ?? null;
+    if (evidence.status === "failed") partial = true;
+  }
+  return partial;
+}
+
+async function fetchSellerBatch(config: ReturnType<typeof configFrom>, ids: string[]) {
+  return mapConcurrent([...new Set(ids)], (id) => fetchSeller(config, id));
+}
+
+function errorResult(error: unknown, requestCursor: string | null, effectiveRequest?: JsonRecord): BunjangSearchResult {
+  const value = error instanceof DomainError ? error : classify(error);
+  const result: Extract<BunjangSearchResult, { outcome: "error" }> = {
+    outcome: "error",
+    error: {
+      code: value.code,
+      retryable: value.retryable,
+      ...(value.retryAfter === undefined ? {} : { retry_after_seconds: value.retryAfter }),
+      message: value.message,
+    },
+    request_cursor: requestCursor,
+    pagination: { has_more: null, next_cursor: null },
+  };
+  if (effectiveRequest) result.effective_request = effectiveRequest;
   return result;
 }
 
-/** Enriches in place; returns how many listings could not be enriched. */
-async function enrichListings(env: Env, listings: Listing[]): Promise<number> {
-  const productIds = [...new Set(listings.map((listing) => listing.product_id))];
-  const detailsById = new Map<number, ListingDetails>();
-  let failures = 0;
+type SearchRow =
+  | { external: true; listing: null }
+  | { external: false; listing: Listing };
 
-  // Match the Python semaphore: at most DETAIL_CONCURRENCY detail requests in flight.
-  let nextIndex = 0;
-  async function worker(): Promise<void> {
-    while (nextIndex < productIds.length) {
-      const productId = productIds[nextIndex++];
-      let details: ListingDetails;
-      try {
-        details = parseProductDetail(await fetchProductDetail(env, productId));
-      } catch {
-        failures++;
-        details = {
-          description: null,
-          image_urls: [],
-          condition: null,
-          category_name: null,
-          brand_name: null,
-          seller_name: null,
-          view_count: null,
-          free_shipping: null,
-          in_person: null,
-        };
-      }
-      detailsById.set(productId, details);
+function filterListings(rows: SearchRow[], input: SearchInput) {
+  const requested = requestedStatuses(input);
+  const excluded = { status: 0, external_ad: 0, unknown_status: 0 };
+  const listings: Listing[] = [];
+  for (const row of rows) {
+    if (row.external) {
+      excluded.external_ad++;
+      continue;
     }
+    if (requested) {
+      if (row.listing.status === "unknown") {
+        excluded.unknown_status++;
+        continue;
+      }
+      if (!requested.includes(row.listing.status as RequestedStatus)) {
+        excluded.status++;
+        continue;
+      }
+    }
+    listings.push(row.listing);
   }
-  const lanes = Array.from(
-    { length: Math.min(DETAIL_CONCURRENCY, productIds.length) },
-    () => worker(),
-  );
-  await Promise.all(lanes);
-
-  for (const listing of listings) {
-    const detail = detailsById.get(listing.product_id);
-    if (!detail) continue;
-    listing.description = detail.description;
-    if (detail.image_urls.length) listing.image_urls = [...detail.image_urls];
-    listing.condition = detail.condition;
-    listing.category_name = detail.category_name;
-    listing.brand_name = detail.brand_name;
-    listing.seller_name = detail.seller_name;
-    listing.view_count = detail.view_count;
-    listing.free_shipping = detail.free_shipping;
-    listing.in_person = detail.in_person;
-  }
-  return failures;
+  return { requested, excluded, listings };
 }
 
-// --- MCP server -------------------------------------------------------------------
+export async function searchListings(env: Env, input: SearchInput): Promise<BunjangSearchResult> {
+  const requestCursor = input.cursor ?? null;
+  let searchWord = "";
+  let effectiveRequest: JsonRecord | undefined;
+  try {
+    const legacy = input as SearchInput & Record<string, unknown>;
+    if ("offset" in legacy || "max_listings" in legacy) {
+      throw new DomainError(
+        "unsupported_filter",
+        false,
+        undefined,
+        "offset and max_listings are no longer supported",
+      );
+    }
+    if (
+      input.min_price_krw !== undefined &&
+      input.max_price_krw !== undefined &&
+      input.min_price_krw > input.max_price_krw
+    ) {
+      throw new DomainError("invalid_query", false, undefined, "min_price_krw must not exceed max_price_krw");
+    }
+    const statuses = requestedStatuses(input) ?? [];
+    if (statuses.includes("sold") && statuses.includes("reserved")) {
+      throw new DomainError("unsupported_filter", false, undefined, "Bunjang accepts SOLD_OUT or RESERVED, not both");
+    }
 
-function text(value: unknown): { content: Array<{ type: "text"; text: string }> } {
+    searchWord = effectiveSearchWord(input);
+    const key = cursorKey(input, searchWord);
+    const nativeCursor = input.cursor ? decodeCursor(input.cursor, key) : null;
+    const params = nativeParams(input, searchWord, nativeCursor);
+    effectiveRequest = params;
+
+    const grid = extractSearchGrid(await getJson(configFrom(env), "/api/search/v8/web/search", params));
+    const observedAt = now();
+    const rows: SearchRow[] = [];
+    for (const item of grid.items) {
+      const external = isExternalAd(item);
+      if (external) rows.push({ listing: null, external: true });
+      else rows.push({ listing: parseSearchListing(item, observedAt), external: false });
+    }
+    const filtered = filterListings(rows, input);
+
+    // Detail and seller stages are independent. A detail failure must not
+    // prevent seller evidence from running for the same page.
+    let partial = false;
+    if (input.include_details !== false && filtered.listings.length) {
+      partial = (await enrichDetails(configFrom(env), filtered.listings)) || partial;
+    }
+    if (input.include_seller_evidence && filtered.listings.length) {
+      partial = (await enrichSellers(configFrom(env), filtered.listings)) || partial;
+    }
+    for (const listing of filtered.listings) {
+      if (input.include_details === false) listing.detail_status = "not_requested";
+      if (!input.include_seller_evidence) {
+        listing.seller_evidence_status = "not_requested";
+        listing.seller_checked_at = null;
+        listing.seller_error = null;
+        listing.seller_evidence = null;
+      }
+    }
+
+    const nextCursor = grid.next_cursor ? encodeCursor(key, grid.next_cursor) : null;
+    const upstreamStatus = statuses.includes("sold")
+      ? "include_sold"
+      : statuses.includes("reserved")
+        ? "include_reserved"
+        : "none";
+    return {
+      outcome: partial ? "partial" : "ok",
+      page_observed_at: observedAt,
+      effective_request: params,
+      applied_filters: {
+        price: {
+          upstream: input.min_price_krw === undefined && input.max_price_krw === undefined ? "none" : "range",
+          post_filter: false,
+        },
+        status: { requested: filtered.requested, upstream: upstreamStatus, post_filter: filtered.requested },
+      },
+      scanned_count: grid.items.length,
+      returned_count: filtered.listings.length,
+      excluded_counts: filtered.excluded,
+      listings: filtered.listings,
+      pagination: {
+        native_page_size: PAGE_SIZE,
+        raw_count: grid.items.length,
+        next_cursor: nextCursor,
+        has_more: grid.next_cursor ? true : false,
+        total_count: { value: null, kind: "unavailable" },
+      },
+      warnings: [
+        {
+          code: "classification_boundary",
+          message: "Marketplace search does not classify model, condition, accessory, or transaction eligibility.",
+        },
+      ],
+    };
+  } catch (error) {
+    return errorResult(error, requestCursor, effectiveRequest);
+  }
+}
+
+const SellerOutputSchema = z
+  .union([
+    z.object({ outcome: z.literal("ok"), sellers: z.array(SellerEvidenceSchema) }),
+    z.object({ outcome: z.literal("partial"), sellers: z.array(SellerEvidenceSchema) }),
+  ])
+  .meta({ type: "object" });
+
+function toolResult(value: object, isError = false) {
   return {
-    content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }],
+    structuredContent: value as Record<string, unknown>,
+    ...(isError ? { isError: true } : {}),
   };
 }
 
 function buildServer(env: Env): McpServer {
   const server = new McpServer(
-    { name: "bunjang-mcp", version: "0.1.0" },
+    { name: "bunjang-mcp", version: SERVER_VERSION },
     {
-      // 2026-07-28 clients cache the tool list for five minutes instead of
-      // re-listing on every session. `private` because the cache scope is a
-      // promise about every caller and every deployment; the list happens to
-      // be the same for everyone today, but nothing here enforces that.
-      // 2025-era clients never see these fields.
       cacheHints: {
         "tools/list": { ttlMs: 300_000, cacheScope: "private" },
         "server/discover": { ttlMs: 300_000, cacheScope: "private" },
@@ -569,60 +1073,39 @@ function buildServer(env: Env): McpServer {
     },
   );
 
-  server.registerTool("bunjang_search", { description: "Search Bunjang listings and summarize their current asking prices. Returns matching listings plus average, highest, and lowest asking price for the returned listings. To paginate, pass the returned next_offset as the next call's offset; has_more says whether more listings are available. There is no cache: every call fetches fresh data.", inputSchema: z.object({
-              query: z.string().describe("Natural-language question or product name to search on Bunjang"),
-              search_word: z
-                .string()
-                .optional()
-                .describe("Optional explicit Bunjang search term override, ideally in Korean"),
-              offset: z
-                .number()
-                .int()
-                .min(0)
-                .default(0)
-                .describe("Zero-based listing offset; use next_offset from the previous result"),
-              max_listings: z
-                .number()
-                .int()
-                .min(1)
-                .max(60)
-                .default(20)
-                .describe("Maximum listings to return"),
-              include_details: z
-                .boolean()
-                .default(true)
-                .describe("Fetch descriptions and original-size image URLs (one upstream request per listing; enrichment can partially fail, and detail_failures in the result counts the listings that came back with search-page fields only)"),
-            }) }, async ({ query, search_word, offset, max_listings, include_details }) => {
-              const result = await searchListings(env, {
-                query,
-                searchWord: search_word ?? null,
-                offset,
-                maxListings: max_listings,
-                includeDetails: include_details,
-              });
-              return text(result);
-            });
+  server.registerTool(
+    "bunjang_search",
+    {
+      description:
+        "Search one native Bunjang page of up to 60 entries. Defaults to details enabled and seller evidence disabled. Use the opaque cursor to request the next native page.",
+      inputSchema: SearchInputSchema,
+      outputSchema: SearchOutputSchema,
+    },
+    async (args) => {
+      const result = await searchListings(env, args as SearchInput);
+      return toolResult(result, result.outcome === "error");
+    },
+  );
+
+  server.registerTool(
+    "bunjang_get_seller_evidence",
+    {
+      description:
+        "Fetch Bunjang shop salesCount evidence for each seller ID. Review evidence is not requested in P0; salesCount is not converted to a protected-payment count.",
+      inputSchema: SellerBatchSchema,
+      outputSchema: SellerOutputSchema,
+    },
+    async ({ seller_ids }) => {
+      const values = await fetchSellerBatch(configFrom(env), seller_ids);
+      const sellers = seller_ids.map((id) => values.get(id)!);
+      const outcome = sellers.some((seller) => seller.status === "failed") ? "partial" : "ok";
+      return toolResult({ outcome, sellers });
+    },
+  );
 
   return server;
 }
 
-// --- entry -------------------------------------------------------------------------
-
-/**
- * No identity headers, so no service.
- *
- * The only way to reach this Worker is through a service binding declared by
- * another Worker in the account, and the only Worker that declares one is the
- * gateway, which never forwards a request it has not authorized. So arriving
- * here without an identity means the deployment is wrong -- the gateway's
- * route for this host lost its `mcp` policy, or something else in the account
- * bound to this Worker directly.
- *
- * 500 rather than 401, because it is true. A 401 would tell the caller to
- * authenticate, and the caller may well have done so correctly; the fault is
- * on this side of the binding. Serving the tools anyway is the specific
- * failure the whole gateway arrangement exists to prevent, so this refuses.
- */
 function refused(): Response {
   return Response.json(
     { error: "no gateway identity", detail: "this service is only reachable through the gateway" },
@@ -632,29 +1115,9 @@ function refused(): Response {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    // Before routing, not after. There is no path here that serves without an
-    // identity, so there is no reason for one to be reachable before the check.
     if (identityFrom(request.headers) === null) return refused();
-
-    // /healthz and /.well-known/oauth-protected-resource are the gateway's
-    // now (healthz answers `ok` as text/plain, not `{"ok":true}`), and the
-    // Python server's `/` index page has no gateway route at all, so the only
-    // path that can arrive here is /mcp. `/mcp/` is folded in because the
-    // Python server accepted it too and the gateway's `/mcp/*` route
-    // forwards it.
     const path = new URL(request.url).pathname.replace(/\/+$/, "");
-    if (path !== "/mcp") {
-      return new Response("not found", { status: 404 });
-    }
-
-    // Dual-era MCP: createMcpHandler serves 2026-07-28 (stateless, per-request)
-    // and legacy 2025-era clients through the stateless handshake fallback.
-    // A fresh handler per request closes over env; each McpServer instance the
-    // factory builds is itself per-request.
-    //
-    // CORS is the gateway's now: under the `mcp` policy it strips
-    // access-control-allow-origin and -expose-headers from whatever the
-    // backend returns and sets its own (gateway src/responseRewrite.ts).
+    if (path !== "/mcp") return new Response("not found", { status: 404 });
     return createMcpHandler(() => buildServer(env)).fetch(request);
   },
 };
