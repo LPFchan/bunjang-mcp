@@ -127,8 +127,8 @@ npm test
 npm run deploy
 ~~~
 
-npm run deploy obtains the Cloudflare token from passage
-(infra/CF_MASTER_TOKEN) unless CLOUDFLARE_API_TOKEN is already exported.
+npm run deploy needs CLOUDFLARE_API_TOKEN exported; on the deploy host it comes
+from ~/.zshenv with the value of passage infra/CF_MASTER_TOKEN.
 Deploying this Worker does not change gateway routes. Adding a route here
 would create an unauthenticated entrance.
 
