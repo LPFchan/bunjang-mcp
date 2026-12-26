@@ -8,12 +8,19 @@ function grid(response: Record<string, unknown>) {
 describe("normalizeSearchWord", () => {
   it("normalizes the existing natural-language query behavior", () => {
     expect(normalizeSearchWord("how much does used iPhone 13 mini go these days?")).toBe(
-      "아이폰13미니",
+      "아이폰 13 미니",
     );
-    expect(normalizeSearchWord("아이폰 13 미니")).toBe("아이폰13미니");
+    expect(normalizeSearchWord("아이폰 13 미니")).toBe("아이폰 13 미니");
     expect(normalizeSearchWord("iPhone 14 Pro Max 256GB, unlocked")).toBe(
-      "아이폰14프로맥스256unlocked",
+      "아이폰 14 프로맥스 256gb unlocked",
     );
+  });
+
+  it("keeps word boundaries and storage units", () => {
+    expect(normalizeSearchWord("SN550 2TB")).toBe("sn550 2tb");
+    expect(normalizeSearchWord("18TB HDD SATA")).toBe("18tb hdd sata");
+    expect(normalizeSearchWord("DDR5 32GB")).toBe("ddr5 32gb");
+    expect(normalizeSearchWord("used for the")).toBe("used for the");
   });
 
   it("rejects blank and punctuation-only queries", () => {

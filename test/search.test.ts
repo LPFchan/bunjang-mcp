@@ -118,7 +118,7 @@ describe("searchListings", () => {
       search_word: "   ",
       include_details: false,
     });
-    expect(queries).toEqual(["  아이폰 17  ", "아이폰13미니"]);
+    expect(queries).toEqual(["  아이폰 17  ", "아이폰 13 미니"]);
   });
 
   it("round-trips a UTF-8 opaque cursor and rejects a mismatched one", async () => {

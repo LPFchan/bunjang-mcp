@@ -141,7 +141,8 @@ describe("MCP handshake", () => {
     ]);
     const schema = body.result.tools[0].inputSchema;
     expect(schema.required).toBeUndefined();
-    expect(schema.properties.search_word).toBeDefined();
+    expect(schema.properties.query.description).toBeTruthy();
+    expect(schema.properties.search_word.description).toBeTruthy();
     expect(schema.properties.min_price_krw).toBeDefined();
     expect(schema.properties.cursor).toBeDefined();
     expect(schema.properties.max_listings).toBeUndefined();

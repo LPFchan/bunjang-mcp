@@ -78,12 +78,11 @@ export function normalizeSearchWord(query: string): string {
   if (!text) throw new Error("query must not be blank");
   let value = text.toLowerCase();
   value = value.replace(/[?!.:,/()[\]{}]+/g, " ");
-  value = value.replace(word("(\\d+)\\s*(gb|g|tb)"), "$1");
   for (const [pattern, replacement] of PHRASES) value = value.replace(pattern, replacement);
   for (const pattern of NOISE) value = value.replace(pattern, " ");
-  value = value.replace(/[^0-9a-zA-Z가-힣]+/g, "");
+  value = value.replace(/[^0-9a-zA-Z가-힣]+/g, " ").trim();
   if (value) return value;
-  const fallback = text.replace(/[^0-9a-zA-Z가-힣]+/g, "");
+  const fallback = text.replace(/[^0-9a-zA-Z가-힣]+/g, " ").trim();
   if (!fallback) throw new Error("query did not contain a usable search term");
   return fallback;
 }
@@ -296,8 +295,18 @@ export interface SearchInput {
 
 const SearchInputSchema = z
   .object({
-    query: z.string().max(512).optional(),
-    search_word: z.string().max(512).optional(),
+    query: z
+      .string()
+      .max(512)
+      .optional()
+      .describe(
+        "Natural-language search, such as `used iPhone 15 Pro 256GB`. Common English product names are translated to Korean, and filler words and punctuation are dropped.",
+      ),
+    search_word: z
+      .string()
+      .max(512)
+      .optional()
+      .describe("Exact search text, sent to Bunjang unchanged. Overrides query."),
     min_price_krw: z.number().int().nonnegative().optional(),
     max_price_krw: z.number().int().nonnegative().optional(),
     statuses: z.array(z.enum(["on_sale", "reserved", "sold"])).max(3).optional(),
