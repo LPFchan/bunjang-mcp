@@ -29,8 +29,9 @@ Input fields:
 
 search_word is optional for compatibility. A nonblank search_word is sent to
 Bunjang exactly as supplied; only the blank check trims it. When it is absent
-or blank, query is normalized using the existing English-to-Korean
-normalization rules. At least one of those fields must contain a usable query.
+or blank, query is normalized: common English product names become Korean,
+filler words and punctuation are dropped, and spaces and units such as 2TB are
+kept. At least one of those fields must contain a usable query.
 
 statuses accepts on_sale, reserved, and sold. Bunjang's native SOLD_OUT and
 RESERVED filters include other statuses, so MCP applies the requested status
